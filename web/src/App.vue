@@ -1,6 +1,6 @@
 <script setup>
 import { ref, onMounted } from 'vue'
-import { api } from './api'
+import { api, setUnauthorizedHandler } from './api'
 import LoginView from './components/LoginView.vue'
 import AppsView from './components/AppsView.vue'
 import DevicesView from './components/DevicesView.vue'
@@ -40,7 +40,15 @@ async function onLogout() {
   tab.value = 'apps'
 }
 
-onMounted(refreshSession)
+onMounted(() => {
+  setUnauthorizedHandler(() => {
+    if (username.value) {
+      username.value = ''
+      showToast('登录状态已过期，请重新登录', true)
+    }
+  })
+  refreshSession()
+})
 </script>
 
 <template>

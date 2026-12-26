@@ -13,7 +13,12 @@ import (
 const profileIdentifier = "topdist.udid.collect"
 const profileUUID = "8F3C0B21-6A44-4E9D-A1C2-5D7E9B0F3A11"
 
-var udidPattern = regexp.MustCompile(`^[0-9A-Fa-f]{40}$`)
+var udidPattern = regexp.MustCompile(`^([0-9A-Fa-f]{40}|[0-9A-Fa-f]{8}-[0-9A-Fa-f]{16})$`)
+
+// IsValidUDID reports whether s matches legacy 40-hex UDIDs or 2018+ 8-16 hex UDIDs.
+func IsValidUDID(s string) bool {
+	return udidPattern.MatchString(strings.TrimSpace(s))
+}
 
 type DeviceInfo struct {
 	UDID       string
@@ -82,7 +87,7 @@ func ParseCallback(formProfile string) (*DeviceInfo, error) {
 			info.Product = s
 		}
 	}
-	if !udidPattern.MatchString(info.UDID) {
+	if !IsValidUDID(info.UDID) {
 		return nil, errors.New("invalid UDID in callback")
 	}
 	return info, nil

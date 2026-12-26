@@ -51,6 +51,7 @@ type Build struct {
 	Entitlements      map[string]any `json:"entitlements,omitempty"`
 	Changelog         string         `json:"changelog"`
 	IsLatest          bool           `json:"is_latest"`
+	InstallCount      int            `json:"install_count"`
 	CreatedAt         string         `json:"created_at"`
 }
 
@@ -70,6 +71,7 @@ type User struct {
 	ID           int64  `json:"id"`
 	Username     string `json:"username"`
 	PasswordHash string `json:"password_hash"`
+	TokenVersion int    `json:"token_version"`
 }
 
 func (b Build) CreatedAtTime() time.Time {
@@ -175,6 +177,7 @@ CREATE TABLE IF NOT EXISTS users (
 	id INTEGER PRIMARY KEY AUTOINCREMENT,
 	username TEXT NOT NULL UNIQUE,
 	password_hash TEXT NOT NULL,
+	token_version INTEGER NOT NULL DEFAULT 1,
 	created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS install_events (
@@ -182,6 +185,10 @@ CREATE TABLE IF NOT EXISTS install_events (
 	build_id INTEGER NOT NULL REFERENCES builds(id) ON DELETE CASCADE,
 	udid TEXT,
 	created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS settings (
+	key TEXT PRIMARY KEY,
+	value TEXT NOT NULL
 );
 `
 	if _, err := s.db.Exec(schema); err != nil {
@@ -226,6 +233,33 @@ func (s *Store) ensureColumns() error {
 		}
 	}
 	_, _ = s.db.Exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_apps_install_token ON apps(install_token) WHERE install_token != ''")
+
+	urows, err := s.db.Query("PRAGMA table_info(users)")
+	if err != nil {
+		return err
+	}
+	defer urows.Close()
+	hasTokenVersion := false
+	for urows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull, pk int
+		var dflt any
+		if err := urows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			return err
+		}
+		if name == "token_version" {
+			hasTokenVersion = true
+		}
+	}
+	if err := urows.Err(); err != nil {
+		return err
+	}
+	if !hasTokenVersion {
+		if _, err := s.db.Exec("ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 1"); err != nil {
+			return fmt.Errorf("migrate users.token_version: %w", err)
+		}
+	}
 	return nil
 }
 
@@ -239,8 +273,8 @@ func now() string { return time.Now().UTC().Format(time.RFC3339) }
 
 func (s *Store) GetUserByUsername(username string) (*User, error) {
 	var u User
-	err := s.db.QueryRow("SELECT id, username, password_hash FROM users WHERE username = ?", username).
-		Scan(&u.ID, &u.Username, &u.PasswordHash)
+	err := s.db.QueryRow("SELECT id, username, password_hash, token_version FROM users WHERE username = ?", username).
+		Scan(&u.ID, &u.Username, &u.PasswordHash, &u.TokenVersion)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -269,16 +303,19 @@ func (s *Store) EnsureAdmin(username, passwordHash string) error {
 	return tx.Commit()
 }
 
-func (s *Store) UpdatePassword(username, passwordHash string) error {
-	res, err := s.db.Exec("UPDATE users SET password_hash = ? WHERE username = ?", passwordHash, username)
+func (s *Store) UpdatePassword(username, passwordHash string) (int, error) {
+	var newVersion int
+	err := s.db.QueryRow(
+		"UPDATE users SET password_hash = ?, token_version = token_version + 1 WHERE username = ? RETURNING token_version",
+		passwordHash, username,
+	).Scan(&newVersion)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, ErrNotFound
+	}
 	if err != nil {
-		return err
+		return 0, err
 	}
-	n, _ := res.RowsAffected()
-	if n == 0 {
-		return ErrNotFound
-	}
-	return nil
+	return newVersion, nil
 }
 
 func (s *Store) CreateBuild(b NewBuild) (int64, int64, error) {
@@ -357,12 +394,26 @@ func (s *Store) ListApps() ([]App, error) {
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	for i := range apps {
-		latest, err := s.getBuild("WHERE app_id = ? AND is_latest = 1", apps[i].ID)
-		if err == nil {
-			apps[i].LatestBuild = latest
-		} else if !errors.Is(err, ErrNotFound) {
+	latestRows, err := s.db.Query("SELECT " + buildCols + " FROM builds b LEFT JOIN apps a ON a.id = b.app_id WHERE b.is_latest = 1")
+	if err != nil {
+		return nil, err
+	}
+	defer latestRows.Close()
+	latestByApp := make(map[int64]*Build, len(apps))
+	for latestRows.Next() {
+		b, err := scanBuild(latestRows)
+		if err != nil {
 			return nil, err
+		}
+		latest := b
+		latestByApp[b.AppID] = &latest
+	}
+	if err := latestRows.Err(); err != nil {
+		return nil, err
+	}
+	for i := range apps {
+		if latest, ok := latestByApp[apps[i].ID]; ok {
+			apps[i].LatestBuild = latest
 		}
 	}
 	return apps, nil
@@ -387,6 +438,30 @@ func (s *Store) GetApp(id int64) (*App, error) {
 		return nil, ErrNotFound
 	}
 	if err != nil {
+		return nil, err
+	}
+	return &a, nil
+}
+
+func (s *Store) GetAppDetail(id int64) (*App, error) {
+	var a App
+	var enabled int
+	err := s.db.QueryRow(`SELECT a.id, a.bundle_id, a.name, a.icon_file, a.install_token,
+		a.install_token_enabled, a.created_at,
+		(SELECT COUNT(*) FROM builds b WHERE b.app_id = a.id) AS build_count
+		FROM apps a WHERE a.id = ?`, id).
+		Scan(&a.ID, &a.BundleID, &a.Name, &a.IconFile, &a.InstallToken, &enabled, &a.CreatedAt, &a.BuildCount)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	a.InstallTokenEnabled = enabled == 1
+	latest, err := s.getBuild("WHERE b.app_id = ? AND b.is_latest = 1", a.ID)
+	if err == nil {
+		a.LatestBuild = latest
+	} else if !errors.Is(err, ErrNotFound) {
 		return nil, err
 	}
 	return &a, nil
@@ -452,7 +527,7 @@ func (s *Store) GetLatestBuildByBundleID(bundleID string) (*Build, error) {
 }
 
 func (s *Store) ListBuilds(appID int64) ([]Build, error) {
-	rows, err := s.db.Query(`SELECT `+buildCols+` FROM builds WHERE app_id = ? ORDER BY created_at DESC, id DESC`, appID)
+	rows, err := s.db.Query(`SELECT `+buildCols+` FROM builds b LEFT JOIN apps a ON a.id = b.app_id WHERE b.app_id = ? ORDER BY b.created_at DESC, b.id DESC`, appID)
 	if err != nil {
 		return nil, err
 	}
@@ -471,7 +546,8 @@ func (s *Store) ListBuilds(appID int64) ([]Build, error) {
 const buildCols = `b.id, b.app_id, COALESCE(a.bundle_id, ''), b.version, b.build_number,
 	b.display_name, b.min_os_version, b.ipa_file, b.icon_file, b.file_size, b.sha256,
 	b.provision_name, b.provision_team, b.provision_type, b.provision_expire_at,
-	b.provisioned_udids, b.entitlements, b.changelog, b.is_latest, b.created_at`
+	b.provisioned_udids, b.entitlements, b.changelog, b.is_latest,
+	(SELECT COUNT(*) FROM install_events ie WHERE ie.build_id = b.id), b.created_at`
 
 type scanner interface {
 	Scan(dest ...any) error
@@ -484,7 +560,7 @@ func scanBuild(row scanner) (Build, error) {
 	err := row.Scan(&b.ID, &b.AppID, &b.BundleID, &b.Version, &b.BuildNumber,
 		&b.DisplayName, &b.MinOSVersion, &b.IPAFile, &b.IconFile, &b.FileSize, &b.SHA256,
 		&b.ProvisionName, &b.ProvisionTeam, &b.ProvisionType, &b.ProvisionExpireAt,
-		&udidsJSON, &entsJSON, &b.Changelog, &isLatest, &b.CreatedAt)
+		&udidsJSON, &entsJSON, &b.Changelog, &isLatest, &b.InstallCount, &b.CreatedAt)
 	if err != nil {
 		return b, err
 	}
@@ -647,6 +723,65 @@ func (s *Store) InstallCount(buildID int64) (int, error) {
 	var n int
 	err := s.db.QueryRow("SELECT COUNT(*) FROM install_events WHERE build_id = ?", buildID).Scan(&n)
 	return n, err
+}
+
+func (s *Store) GetSetting(key string) (string, error) {
+	var val string
+	err := s.db.QueryRow("SELECT value FROM settings WHERE key = ?", key).Scan(&val)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return val, nil
+}
+
+func (s *Store) SetSetting(key, value string) error {
+	_, err := s.db.Exec(`INSERT INTO settings (key, value) VALUES (?, ?)
+		ON CONFLICT(key) DO UPDATE SET value = excluded.value`, key, value)
+	return err
+}
+
+func (s *Store) DeleteSetting(key string) error {
+	_, err := s.db.Exec("DELETE FROM settings WHERE key = ?", key)
+	return err
+}
+
+func (s *Store) PruneOldBuilds(appID int64, keep int) ([]Build, error) {
+	if keep <= 0 {
+		return nil, nil
+	}
+	builds, err := s.ListBuilds(appID)
+	if err != nil {
+		return nil, err
+	}
+	if len(builds) <= keep {
+		return nil, nil
+	}
+	toDelete := builds[keep:]
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	for _, b := range toDelete {
+		if _, err := tx.Exec("DELETE FROM builds WHERE id = ?", b.ID); err != nil {
+			return nil, err
+		}
+	}
+	if _, err := tx.Exec("UPDATE builds SET is_latest = 0 WHERE app_id = ?", appID); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(`UPDATE builds SET is_latest = 1 WHERE id = (
+		SELECT id FROM builds WHERE app_id = ? ORDER BY created_at DESC, id DESC LIMIT 1
+	)`, appID); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return toDelete, nil
 }
 
 func nonNilStrings(in []string) []string {

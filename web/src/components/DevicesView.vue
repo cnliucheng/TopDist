@@ -1,5 +1,6 @@
 <script setup>
 import { ref, onMounted } from 'vue'
+import QRCode from 'qrcode'
 import { api, formatDate } from '../api'
 
 const emit = defineEmits(['toast'])
@@ -8,6 +9,9 @@ const loading = ref(false)
 const showAdd = ref(false)
 const editTarget = ref(null)
 const form = ref({ udid: '', name: '', note: '', status: 'active' })
+const shareLink = ref(null)
+const shareQR = ref('')
+const shareCopied = ref(false)
 
 async function load() {
   loading.value = true
@@ -74,6 +78,31 @@ async function copyAll() {
   }
 }
 
+async function openShare() {
+  try {
+    const link = await api.udidShareLink()
+    shareLink.value = link
+    shareQR.value = await QRCode.toDataURL(link.page_url, {
+      width: 360,
+      margin: 1,
+      color: { dark: '#111827', light: '#ffffff' },
+    })
+  } catch (e) {
+    emit('toast', e.message, true)
+  }
+}
+
+async function copyShareURL() {
+  if (!shareLink.value) return
+  try {
+    await navigator.clipboard.writeText(shareLink.value.page_url)
+    shareCopied.value = true
+    setTimeout(() => (shareCopied.value = false), 1800)
+  } catch {
+    emit('toast', '复制失败，请手动选择', true)
+  }
+}
+
 onMounted(load)
 </script>
 
@@ -85,6 +114,7 @@ onMounted(load)
         <p class="page-desc">Ad Hoc 签名要求每台设备的 UDID 写入描述文件，账号上限 100 台</p>
       </div>
       <div class="btn-group">
+        <button class="btn" @click="openShare">分享采集二维码</button>
         <a class="btn" href="/api/udid/remove.mobileconfig">清除采集描述文件</a>
         <a class="btn primary" href="/api/udid/profile.mobileconfig">获取本机 UDID</a>
       </div>
@@ -114,7 +144,7 @@ onMounted(load)
 
     <div class="card" style="padding: 16px 20px; margin-bottom: 20px; display: flex; align-items: center; justify-content: space-between; gap: 12px">
       <div style="font-size: 13px; color: var(--text-2)">
-        需要立即补录？也可手动输入 40 位 UDID，或一键复制全部 UDID 用于 Apple Developer Portal。
+        需要立即补录？也可手动输入 UDID（40 位或 XXXXXXXX-XXXXXXXXXXXXXXXX），或一键复制全部 UDID 用于 Apple Developer Portal。
       </div>
       <div class="btn-group">
         <button class="btn sm" @click="copyAll" :disabled="!devices.length">复制全部 UDID</button>
@@ -162,8 +192,8 @@ onMounted(load)
         </div>
         <div class="modal-body">
           <div class="field">
-            <label>UDID（40 位十六进制）</label>
-            <input v-model="form.udid" class="input mono" placeholder="40 位十六进制字符串" />
+            <label>UDID（40 位十六进制或 XXXXXXXX-XXXXXXXXXXXXXXXX）</label>
+            <input v-model="form.udid" class="input mono" placeholder="例如 00008020-001C2D3E4F5A6B7C 或 40 位十六进制" />
           </div>
           <div class="field">
             <label>名称</label>
@@ -208,6 +238,29 @@ onMounted(load)
         <div class="modal-foot">
           <button class="btn" @click="editTarget = null">取消</button>
           <button class="btn primary" @click="submitEdit">保存</button>
+        </div>
+      </div>
+    </div>
+    <div v-if="shareLink" class="modal-mask" @click.self="shareLink = null">
+      <div class="modal">
+        <div class="modal-head">
+          <div class="modal-title">临时 UDID 采集链接</div>
+          <button class="close-btn" @click="shareLink = null">x</button>
+        </div>
+        <div class="modal-body">
+          <div v-if="shareQR" class="qr-box"><img :src="shareQR" alt="UDID 采集二维码" /></div>
+          <div style="text-align: center; font-size: 12px; color: var(--text-3); margin-bottom: 14px">
+            外部测试机无需登录，使用 iPhone 相机扫码并在 Safari 中打开即可上报 UDID
+          </div>
+          <div style="display: flex; align-items: center; gap: 8px; margin-bottom: 10px">
+            <code class="mono" style="flex: 1; padding: 9px 12px; background: var(--surface-soft); border: 1px solid var(--border); border-radius: 8px; word-break: break-all">
+              {{ shareLink.page_url }}
+            </code>
+            <button class="btn sm" @click="copyShareURL">{{ shareCopied ? '已复制' : '复制' }}</button>
+          </div>
+          <div style="font-size: 12px; color: var(--text-3)">
+            有效期至：{{ formatDate(shareLink.expires_at) }}
+          </div>
         </div>
       </div>
     </div>

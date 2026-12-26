@@ -5,23 +5,24 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"path/filepath"
-	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
 	"topdist/internal/auth"
 	"topdist/internal/ipa"
 	"topdist/internal/store"
+	"topdist/internal/udid"
 )
 
 const maxUploadSize = 1024 << 20 // 1 GiB
-
-var udidRe = regexp.MustCompile(`^[0-9A-Fa-f]{40}$`)
 
 func randomToken() string {
 	b := make([]byte, 16)
@@ -29,14 +30,42 @@ func randomToken() string {
 	return hex.EncodeToString(b)
 }
 
-func (s *Server) allowLogin(r *http.Request) bool {
-	ip, _, err := net.SplitHostPort(r.RemoteAddr)
+func clientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
-		ip = r.RemoteAddr
+		host = r.RemoteAddr
 	}
+	if addr, err := netip.ParseAddr(strings.TrimSpace(host)); err == nil {
+		if addr.IsLoopback() || addr.IsPrivate() {
+			if realIP := strings.TrimSpace(r.Header.Get("X-Real-IP")); realIP != "" {
+				if parsed, err := netip.ParseAddr(realIP); err == nil {
+					return parsed.String()
+				}
+			}
+			if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+				first := strings.TrimSpace(strings.Split(xff, ",")[0])
+				if parsed, err := netip.ParseAddr(first); err == nil {
+					return parsed.String()
+				}
+			}
+		}
+		return addr.String()
+	}
+	return host
+}
+
+func (s *Server) allowLogin(r *http.Request) bool {
+	ip := clientIP(r)
 	s.loginMu.Lock()
 	defer s.loginMu.Unlock()
 	now := time.Now()
+	if len(s.attempts) > 100 {
+		for k, v := range s.attempts {
+			if now.After(v.reset) {
+				delete(s.attempts, k)
+			}
+		}
+	}
 	a, ok := s.attempts[ip]
 	if !ok || now.After(a.reset) {
 		s.attempts[ip] = loginAttempt{count: 1, reset: now.Add(time.Minute)}
@@ -65,7 +94,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "invalid username or password")
 		return
 	}
-	s.auth.SetSession(w, user.Username)
+	s.auth.SetSession(w, user.Username, user.TokenVersion)
 	writeJSON(w, http.StatusOK, map[string]any{"username": user.Username})
 }
 
@@ -75,12 +104,12 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
-	username, _ := s.auth.Authenticate(r)
+	username, _ := s.authenticateSession(r)
 	writeJSON(w, http.StatusOK, map[string]any{"username": username})
 }
 
 func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
-	username, _ := s.auth.Authenticate(r)
+	username, _ := s.authenticateSession(r)
 	var req struct {
 		OldPassword string `json:"old_password"`
 		NewPassword string `json:"new_password"`
@@ -103,10 +132,12 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "hash failed")
 		return
 	}
-	if err := s.store.UpdatePassword(username, hash); err != nil {
+	newVersion, err := s.store.UpdatePassword(username, hash)
+	if err != nil {
 		writeError(w, http.StatusInternalServerError, "update failed")
 		return
 	}
+	s.auth.SetSession(w, username, newVersion)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -125,18 +156,16 @@ func (s *Server) handleGetApp(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid app id")
 		return
 	}
-	apps, err := s.store.ListApps()
+	app, err := s.store.GetAppDetail(id)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "app not found")
+		return
+	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	for _, a := range apps {
-		if a.ID == id {
-			writeJSON(w, http.StatusOK, a)
-			return
-		}
-	}
-	writeError(w, http.StatusNotFound, "app not found")
+	writeJSON(w, http.StatusOK, app)
 }
 
 func (s *Server) handleListBuilds(w http.ResponseWriter, r *http.Request) {
@@ -155,51 +184,93 @@ func (s *Server) handleListBuilds(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleUploadIPA(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxUploadSize)
-	if err := r.ParseMultipartForm(32 << 20); err != nil {
-		writeError(w, http.StatusBadRequest, "failed to read upload (max 1 GiB): "+err.Error())
+	mr, err := r.MultipartReader()
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid multipart upload: "+err.Error())
 		return
 	}
+
+	var ipaName, ipaPath, sha256Hex, changelog string
+	var written int64
+	gotIPA := false
+	cleanupIPA := func() {
+		if ipaPath != "" {
+			_ = os.Remove(ipaPath)
+			ipaPath = ""
+		}
+	}
 	defer func() {
-		if r.MultipartForm != nil {
-			_ = r.MultipartForm.RemoveAll()
+		if ipaPath != "" {
+			cleanupIPA()
 		}
 	}()
 
-	file, header, err := r.FormFile("ipa")
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "missing ipa file")
-		return
-	}
-	defer file.Close()
-	if !strings.HasSuffix(strings.ToLower(header.Filename), ".ipa") {
-		writeError(w, http.StatusBadRequest, "file must be an .ipa")
-		return
+	for {
+		part, err := mr.NextPart()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "failed to read upload (max 1 GiB): "+err.Error())
+			return
+		}
+		switch part.FormName() {
+		case "changelog":
+			data, err := io.ReadAll(io.LimitReader(part, 64<<10))
+			_ = part.Close()
+			if err != nil {
+				writeError(w, http.StatusBadRequest, "failed to read changelog")
+				return
+			}
+			changelog = strings.TrimSpace(string(data))
+		case "ipa":
+			if gotIPA {
+				_ = part.Close()
+				continue
+			}
+			if !strings.HasSuffix(strings.ToLower(part.FileName()), ".ipa") {
+				_ = part.Close()
+				writeError(w, http.StatusBadRequest, "file must be an .ipa")
+				return
+			}
+			ipaName = randomToken() + ".ipa"
+			ipaPath = filepath.Join(s.cfg.DataDir, "ipa", ipaName)
+			dst, err := os.OpenFile(ipaPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+			if err != nil {
+				_ = part.Close()
+				ipaPath = ""
+				writeError(w, http.StatusInternalServerError, "cannot store ipa")
+				return
+			}
+			hasher := sha256.New()
+			written, err = io.Copy(dst, io.TeeReader(part, hasher))
+			closeErr := dst.Close()
+			_ = part.Close()
+			if err != nil || closeErr != nil {
+				cleanupIPA()
+				writeError(w, http.StatusBadRequest, "failed to write ipa")
+				return
+			}
+			if written == 0 {
+				cleanupIPA()
+				writeError(w, http.StatusBadRequest, "empty ipa")
+				return
+			}
+			sha256Hex = hex.EncodeToString(hasher.Sum(nil))
+			gotIPA = true
+		default:
+			_ = part.Close()
+		}
 	}
 
-	ipaName := randomToken() + ".ipa"
-	ipaPath := filepath.Join(s.cfg.DataDir, "ipa", ipaName)
-	dst, err := os.OpenFile(ipaPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "cannot store ipa")
-		return
-	}
-	hasher := sha256.New()
-	written, err := io.Copy(dst, io.TeeReader(file, hasher))
-	closeErr := dst.Close()
-	if err != nil || closeErr != nil {
-		_ = os.Remove(ipaPath)
-		writeError(w, http.StatusInternalServerError, "failed to write ipa")
-		return
-	}
-	if written == 0 {
-		_ = os.Remove(ipaPath)
-		writeError(w, http.StatusBadRequest, "empty ipa")
+	if !gotIPA {
+		writeError(w, http.StatusBadRequest, "missing ipa file")
 		return
 	}
 
 	parsed, err := ipa.Parse(ipaPath)
 	if err != nil {
-		_ = os.Remove(ipaPath)
+		cleanupIPA()
 		writeError(w, http.StatusBadRequest, "invalid ipa: "+err.Error())
 		return
 	}
@@ -212,7 +283,7 @@ func (s *Server) handleUploadIPA(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	_, buildID, err := s.store.CreateBuild(store.NewBuild{
+	appID, buildID, err := s.store.CreateBuild(store.NewBuild{
 		BundleID:          parsed.BundleID,
 		AppName:           parsed.AppName,
 		Version:           parsed.Version,
@@ -222,25 +293,128 @@ func (s *Server) handleUploadIPA(w http.ResponseWriter, r *http.Request) {
 		IPAFile:           ipaName,
 		IconFile:          iconFile,
 		FileSize:          written,
-		SHA256:            hex.EncodeToString(hasher.Sum(nil)),
+		SHA256:            sha256Hex,
 		ProvisionName:     parsed.ProvisionName,
 		ProvisionTeam:     parsed.ProvisionTeam,
 		ProvisionType:     parsed.ProvisionType,
 		ProvisionExpireAt: parsed.ProvisionExpireAt,
 		ProvisionedUDIDs:  parsed.ProvisionedUDIDs,
 		Entitlements:      parsed.Entitlements,
-		Changelog:         strings.TrimSpace(r.FormValue("changelog")),
+		Changelog:         changelog,
 	})
 	if err != nil {
-		_ = os.Remove(ipaPath)
+		cleanupIPA()
 		if iconFile != "" {
 			_ = os.Remove(filepath.Join(s.cfg.DataDir, "icons", iconFile))
 		}
 		writeError(w, http.StatusInternalServerError, "save build failed: "+err.Error())
 		return
 	}
+	ipaPath = "" // ownership transferred to store
+	if retain := s.effectiveRetainBuilds(); retain > 0 {
+		_, _ = s.pruneAndRemoveFiles(appID, retain)
+	}
 	build, _ := s.store.GetBuild(buildID)
 	writeJSON(w, http.StatusCreated, build)
+}
+
+func (s *Server) effectiveRetainBuilds() int {
+	if raw, err := s.store.GetSetting("retain_builds"); err == nil && raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n >= 0 {
+			return n
+		}
+	}
+	return s.cfg.RetainBuilds
+}
+
+func (s *Server) pruneAndRemoveFiles(appID int64, keep int) (int, error) {
+	removed, err := s.store.PruneOldBuilds(appID, keep)
+	if err != nil {
+		return 0, err
+	}
+	for _, b := range removed {
+		if b.IPAFile != "" {
+			_ = os.Remove(filepath.Join(s.cfg.DataDir, "ipa", b.IPAFile))
+		}
+		if b.IconFile != "" {
+			_ = os.Remove(filepath.Join(s.cfg.DataDir, "icons", b.IconFile))
+		}
+	}
+	return len(removed), nil
+}
+
+func (s *Server) handlePruneAppBuilds(w http.ResponseWriter, r *http.Request) {
+	id, err := parseID(r, "id")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid app id")
+		return
+	}
+	var req struct {
+		Keep int `json:"keep"`
+	}
+	if err := jsonDecode(r, &req); err != nil || req.Keep <= 0 {
+		writeError(w, http.StatusBadRequest, "keep must be a positive integer")
+		return
+	}
+	if _, err := s.store.GetApp(id); err != nil {
+		writeError(w, http.StatusNotFound, "app not found")
+		return
+	}
+	n, err := s.pruneAndRemoveFiles(id, req.Keep)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"removed": n})
+}
+
+func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
+	uploadToken, _ := s.store.GetSetting("upload_token")
+	writeJSON(w, http.StatusOK, map[string]any{
+		"retain_builds":       s.effectiveRetainBuilds(),
+		"upload_token":        uploadToken,
+		"env_upload_token_set": s.cfg.UploadToken != "",
+	})
+}
+
+func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		RetainBuilds *int `json:"retain_builds"`
+	}
+	if err := jsonDecode(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request")
+		return
+	}
+	if req.RetainBuilds != nil {
+		if *req.RetainBuilds < 0 {
+			writeError(w, http.StatusBadRequest, "retain_builds must be >= 0")
+			return
+		}
+		if err := s.store.SetSetting("retain_builds", strconv.Itoa(*req.RetainBuilds)); err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
+	s.handleGetSettings(w, r)
+}
+
+func (s *Server) handleRotateUploadToken(w http.ResponseWriter, r *http.Request) {
+	b := make([]byte, 32)
+	_, _ = rand.Read(b)
+	token := hex.EncodeToString(b)
+	if err := s.store.SetSetting("upload_token", token); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"upload_token": token})
+}
+
+func (s *Server) handleDeleteUploadToken(w http.ResponseWriter, r *http.Request) {
+	if err := s.store.DeleteSetting("upload_token"); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (s *Server) handleUpdateBuild(w http.ResponseWriter, r *http.Request) {
@@ -396,12 +570,12 @@ func (s *Server) handleCreateDevice(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid request")
 		return
 	}
-	udid := strings.ToUpper(strings.TrimSpace(req.UDID))
-	if !udidRe.MatchString(udid) {
-		writeError(w, http.StatusBadRequest, "UDID must be 40 hexadecimal characters")
+	udidStr := strings.ToUpper(strings.TrimSpace(req.UDID))
+	if !udid.IsValidUDID(udidStr) {
+		writeError(w, http.StatusBadRequest, "invalid UDID format (expected 40 hex chars or XXXXXXXX-XXXXXXXXXXXXXXXX)")
 		return
 	}
-	d, err := s.store.UpsertDevice(udid, "", "")
+	d, err := s.store.UpsertDevice(udidStr, "", "")
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -411,7 +585,7 @@ func (s *Server) handleCreateDevice(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		d, _ = s.store.GetDevice(udid)
+		d, _ = s.store.GetDevice(udidStr)
 	}
 	writeJSON(w, http.StatusCreated, d)
 }

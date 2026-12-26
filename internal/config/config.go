@@ -6,30 +6,41 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
 type Config struct {
-	Addr        string
-	DataDir     string
-	BaseURL     string
-	AdminUser   string
-	AdminPass   string
-	Secret      []byte
-	InstallTTL  int64 // seconds
-	SessionTTL  int64 // seconds
+	Addr         string
+	DataDir      string
+	BaseURL      string
+	AdminUser    string
+	AdminPass    string
+	UploadToken  string
+	RetainBuilds int
+	Secret       []byte
+	InstallTTL   int64 // seconds
+	SessionTTL   int64 // seconds
 	SecureCookie bool
 }
 
 func Load() (*Config, error) {
+	retain := 0
+	if raw := env("TOPDIST_RETAIN_BUILDS", ""); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			retain = n
+		}
+	}
 	cfg := &Config{
-		Addr:       env("TOPDIST_ADDR", ":8080"),
-		DataDir:    env("TOPDIST_DATA", "./data"),
-		BaseURL:    strings.TrimRight(env("TOPDIST_BASE_URL", "http://localhost:8080"), "/"),
-		AdminUser:  env("TOPDIST_ADMIN_USER", "admin"),
-		AdminPass:  env("TOPDIST_ADMIN_PASS", ""),
-		InstallTTL: 1800,
-		SessionTTL: 86400,
+		Addr:         env("TOPDIST_ADDR", ":8080"),
+		DataDir:      env("TOPDIST_DATA", "./data"),
+		BaseURL:      strings.TrimRight(env("TOPDIST_BASE_URL", "http://localhost:8080"), "/"),
+		AdminUser:    env("TOPDIST_ADMIN_USER", "admin"),
+		AdminPass:    env("TOPDIST_ADMIN_PASS", ""),
+		UploadToken:  env("TOPDIST_UPLOAD_TOKEN", ""),
+		RetainBuilds: retain,
+		InstallTTL:   1800,
+		SessionTTL:   86400,
 	}
 	cfg.SecureCookie = strings.HasPrefix(cfg.BaseURL, "https://")
 

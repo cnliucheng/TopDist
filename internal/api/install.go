@@ -161,12 +161,17 @@ func (s *Server) handleCheckUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	current := strings.TrimSpace(r.URL.Query().Get("version"))
+	currentBuild := strings.TrimSpace(r.URL.Query().Get("build"))
 	build, err := s.store.GetLatestBuildByBundleID(bundleID)
 	if err != nil {
 		writeError(w, http.StatusNotFound, "app not found")
 		return
 	}
-	needsUpdate := current != "" && compareVersions(build.Version, current) > 0
+	needsUpdate := false
+	if current != "" {
+		cmp := compareVersions(build.Version, current)
+		needsUpdate = cmp > 0 || (cmp == 0 && currentBuild != "" && build.BuildNumber != "" && compareVersions(build.BuildNumber, currentBuild) > 0)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"bundle_id":          build.BundleID,
 		"display_name":       build.DisplayName,

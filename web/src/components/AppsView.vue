@@ -41,8 +41,12 @@ const uploading = ref(false)
 const progress = ref(0)
 const uploadResult = ref(null)
 const uploadError = ref('')
+const missingTarget = ref(null)
+const missingCopied = ref(false)
+const editBuildTarget = ref(null)
+const editBuildChangelog = ref('')
 
-const deviceSet = computed(() => new Set(devices.value.map((d) => d.udid)))
+const activeDevices = computed(() => devices.value.filter((d) => d.status === 'active'))
 const totalBuilds = computed(() => apps.value.reduce((n, a) => n + (a.build_count || 0), 0))
 const expirySoon = (iso) => {
   if (!iso) return false
@@ -50,8 +54,78 @@ const expirySoon = (iso) => {
 }
 const coveredCount = (build) => {
   if (!build) return 0
-  const list = build.provisioned_udids || []
-  return list.filter((u) => deviceSet.value.has(String(u).toUpperCase())).length
+  const provSet = new Set((build.provisioned_udids || []).map((u) => String(u).toUpperCase()))
+  return activeDevices.value.filter((d) => provSet.has(d.udid.toUpperCase())).length
+}
+const missingDevices = (build) => {
+  if (!build) return []
+  const provSet = new Set((build.provisioned_udids || []).map((u) => String(u).toUpperCase()))
+  return activeDevices.value.filter((d) => !provSet.has(d.udid.toUpperCase()))
+}
+
+function openMissing(build) {
+  missingTarget.value = build
+  missingCopied.value = false
+}
+
+async function copyMissingUDIDs() {
+  if (!missingTarget.value) return
+  const list = missingDevices(missingTarget.value).map((d) => d.udid)
+  if (!list.length) return
+  try {
+    await navigator.clipboard.writeText(list.join('\n'))
+    missingCopied.value = true
+    emit('toast', `已复制 ${list.length} 个未覆盖 UDID`)
+    setTimeout(() => (missingCopied.value = false), 1800)
+  } catch {
+    emit('toast', '复制失败，请手动选择', true)
+  }
+}
+
+function openEditBuild(build) {
+  editBuildTarget.value = build
+  editBuildChangelog.value = build.changelog || ''
+}
+
+async function submitEditBuild() {
+  if (!editBuildTarget.value) return
+  try {
+    const updated = await api.updateBuild(editBuildTarget.value.id, editBuildChangelog.value.trim())
+    const idx = historyBuilds.value.findIndex((b) => b.id === updated.id)
+    if (idx >= 0) historyBuilds.value[idx] = updated
+    emit('toast', '已更新说明')
+    editBuildTarget.value = null
+    await load()
+  } catch (e) {
+    emit('toast', e.message, true)
+  }
+}
+
+async function pruneOldBuilds() {
+  if (!selectedApp.value) return
+  const raw = prompt('每个应用保留最近多少个构建？（其余旧构建与 IPA 文件会被删除）', '5')
+  if (raw === null) return
+  const keep = parseInt(raw.trim(), 10)
+  if (!Number.isFinite(keep) || keep <= 0) {
+    emit('toast', '请输入大于 0 的整数', true)
+    return
+  }
+  try {
+    const res = await api.pruneBuilds(selectedApp.value.id, keep)
+    emit('toast', res.removed > 0 ? `已清理 ${res.removed} 个旧构建` : '无需清理')
+    await load()
+    const fresh = apps.value.find((a) => a.id === selectedApp.value?.id)
+    if (fresh) openHistory(fresh)
+  } catch (e) {
+    emit('toast', e.message, true)
+  }
+}
+
+function installFromUpload() {
+  if (!uploadResult.value) return
+  const b = uploadResult.value
+  closeUpload()
+  openInstall(b)
 }
 
 async function load() {
@@ -231,14 +305,14 @@ onMounted(load)
         <div class="stat-value">{{ totalBuilds }}</div>
       </div>
       <div class="stat">
-        <div class="stat-label">已登记设备</div>
-        <div class="stat-value">{{ devices.length }} <span style="font-size: 13px; color: var(--text-3); font-weight: 400">/ 100</span></div>
+        <div class="stat-label">活跃设备</div>
+        <div class="stat-value">{{ activeDevices.length }} <span style="font-size: 13px; color: var(--text-3); font-weight: 400">/ 100</span></div>
       </div>
       <div class="stat">
         <div class="stat-label">Ad Hoc 设备额度</div>
         <div class="stat-value" style="font-size: 18px; padding-top: 5px">
-          <span class="tag" :class="devices.length >= 95 ? 'red' : 'green'">
-            {{ devices.length >= 95 ? '接近上限' : '可用' }}
+          <span class="tag" :class="activeDevices.length >= 95 ? 'red' : 'green'">
+            {{ activeDevices.length >= 95 ? '接近上限' : '可用' }}
           </span>
         </div>
       </div>
@@ -272,7 +346,16 @@ onMounted(load)
         </div>
 
         <div v-if="app.latest_build" class="app-foot-meta">
-          覆盖 {{ coveredCount(app.latest_build) }} / {{ (app.latest_build.provisioned_udids || []).length }} 台已登记设备
+          活跃设备 {{ coveredCount(app.latest_build) }} / {{ activeDevices.length }}
+          <button
+            v-if="missingDevices(app.latest_build).length"
+            class="tag amber"
+            style="border: none; cursor: pointer; margin-left: 4px"
+            @click="openMissing(app.latest_build)"
+          >
+            缺失 {{ missingDevices(app.latest_build).length }} 台
+          </button>
+          · 包内 {{ (app.latest_build.provisioned_udids || []).length }} 台
           · {{ formatSize(app.latest_build.file_size) }}
         </div>
 
@@ -328,8 +411,13 @@ onMounted(load)
           <div v-if="uploadError" class="notice error">{{ uploadError }}</div>
 
           <div v-if="uploadResult" class="notice" style="margin-top: 12px">
-            解析成功：{{ uploadResult.display_name }} · {{ uploadResult.version }} ·
-            {{ uploadResult.provision_type }} · 描述文件包含 {{ (uploadResult.provisioned_udids || []).length }} 台设备
+            <div>
+              解析成功：{{ uploadResult.display_name }} · {{ uploadResult.version }} ·
+              {{ uploadResult.provision_type }} · 描述文件包含 {{ (uploadResult.provisioned_udids || []).length }} 台设备
+            </div>
+            <button class="btn sm primary" style="margin-top: 10px" @click="installFromUpload">
+              生成安装二维码
+            </button>
           </div>
         </div>
         <div class="modal-foot">
@@ -350,6 +438,7 @@ onMounted(load)
             <div class="mono" style="color: var(--text-3); margin-top: 2px">{{ selectedApp.bundle_id }}</div>
           </div>
           <div class="btn-group">
+            <button v-if="historyBuilds.length > 1" class="btn sm" @click="pruneOldBuilds">清理旧构建</button>
             <button class="btn sm danger" @click="deleteHistoryApp">删除应用</button>
             <button class="close-btn" @click="showHistory = false">x</button>
           </div>
@@ -359,7 +448,7 @@ onMounted(load)
             <table class="data">
               <thead>
                 <tr>
-                  <th>版本</th><th>大小</th><th>签名 / 到期</th><th>覆盖设备</th><th>上传时间</th><th>操作</th>
+                  <th>版本</th><th>大小</th><th>签名 / 到期</th><th>覆盖活跃设备</th><th>安装次数</th><th>上传时间</th><th>操作</th>
                 </tr>
               </thead>
               <tbody>
@@ -368,7 +457,7 @@ onMounted(load)
                     <strong>{{ b.version }}</strong>
                     <span class="mono" style="color: var(--text-3); margin-left: 6px">{{ b.build_number }}</span>
                     <span v-if="b.is_latest" class="tag blue" style="margin-left: 6px">最新</span>
-                    <div v-if="b.changelog" style="font-size: 11px; color: var(--text-3); margin-top: 2px">{{ b.changelog }}</div>
+                    <div v-if="b.changelog" style="font-size: 11px; color: var(--text-3); margin-top: 2px; white-space: pre-wrap">{{ b.changelog }}</div>
                   </td>
                   <td>{{ formatSize(b.file_size) }}</td>
                   <td>
@@ -377,11 +466,23 @@ onMounted(load)
                       {{ formatDate(b.provision_expire_at) }}
                     </div>
                   </td>
-                  <td>{{ coveredCount(b) }} / {{ (b.provisioned_udids || []).length }}</td>
+                  <td>
+                    <span>{{ coveredCount(b) }} / {{ activeDevices.length }}</span>
+                    <button
+                      v-if="missingDevices(b).length"
+                      class="tag amber"
+                      style="border: none; cursor: pointer; margin-left: 6px"
+                      @click="openMissing(b)"
+                    >
+                      缺失 {{ missingDevices(b).length }}
+                    </button>
+                  </td>
+                  <td>{{ b.install_count || 0 }}</td>
                   <td style="white-space: nowrap">{{ formatDate(b.created_at) }}</td>
                   <td>
                     <div class="btn-group">
                       <button class="btn sm primary" @click="openInstall(b)">安装</button>
+                      <button class="btn sm" @click="openEditBuild(b)">编辑说明</button>
                       <button class="btn sm danger" @click="removeBuild(b)">删除</button>
                     </div>
                   </td>
@@ -419,5 +520,50 @@ onMounted(load)
     </div>
 
     <InstallModal v-if="installTarget && installLink" :build="installTarget" :link="installLink" @close="installTarget = null" />
+
+    <!-- Missing devices modal -->
+    <div v-if="missingTarget" class="modal-mask" @click.self="missingTarget = null">
+      <div class="modal">
+        <div class="modal-head">
+          <div class="modal-title">未覆盖的活跃设备</div>
+          <button class="close-btn" @click="missingTarget = null">x</button>
+        </div>
+        <div class="modal-body">
+          <div style="font-size: 13px; color: var(--text-2); margin-bottom: 12px">
+            以下活跃设备未包含在 <strong>{{ missingTarget.display_name }} {{ missingTarget.version }}</strong> 的描述文件中：
+          </div>
+          <div v-for="d in missingDevices(missingTarget)" :key="d.id" style="padding: 8px 0; border-bottom: 1px solid var(--border)">
+            <div style="font-size: 13px; font-weight: 500">{{ d.name || '未命名设备' }} <span style="color: var(--text-3); font-weight: 400">{{ d.model }}</span></div>
+            <div class="mono" style="font-size: 12px; color: var(--text-2)">{{ d.udid }}</div>
+          </div>
+        </div>
+        <div class="modal-foot">
+          <button class="btn" @click="missingTarget = null">关闭</button>
+          <button class="btn primary" @click="copyMissingUDIDs">
+            {{ missingCopied ? '已复制' : '一键复制缺失 UDID' }}
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Edit changelog modal -->
+    <div v-if="editBuildTarget" class="modal-mask" @click.self="editBuildTarget = null">
+      <div class="modal">
+        <div class="modal-head">
+          <div class="modal-title">编辑更新说明 · {{ editBuildTarget.version }}</div>
+          <button class="close-btn" @click="editBuildTarget = null">x</button>
+        </div>
+        <div class="modal-body">
+          <div class="field">
+            <label>更新说明</label>
+            <textarea v-model="editBuildChangelog" class="textarea" rows="5" placeholder="本次构建更新内容"></textarea>
+          </div>
+        </div>
+        <div class="modal-foot">
+          <button class="btn" @click="editBuildTarget = null">取消</button>
+          <button class="btn primary" @click="submitEditBuild">保存</button>
+        </div>
+      </div>
+    </div>
   </div>
 </template>

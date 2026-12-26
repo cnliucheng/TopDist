@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"image/png"
 	"io"
 	"path"
 	"strings"
@@ -168,8 +167,8 @@ func Parse(ipaPath string) (*Result, error) {
 	if icon := findIcon(zr.File, appPrefix, iconCandidates, fallbackIcon); icon != nil {
 		data, err := readLimited(icon, maxIconBytes)
 		if err == nil {
-			if _, err := png.Decode(bytes.NewReader(data)); err == nil {
-				res.IconPNG = data
+			if normalized, err := normalizePNG(data); err == nil {
+				res.IconPNG = normalized
 			}
 		}
 	}

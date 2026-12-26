@@ -46,9 +46,9 @@ func equal(a, b string) bool {
 	return hmac.Equal([]byte(a), []byte(b))
 }
 
-func (m *Manager) SetSession(w http.ResponseWriter, username string) {
+func (m *Manager) SetSession(w http.ResponseWriter, username string, tokenVersion int) {
 	exp := time.Now().Add(time.Duration(m.ttl) * time.Second).Unix()
-	payload := base64.RawURLEncoding.EncodeToString([]byte(fmt.Sprintf("%s|%d", username, exp)))
+	payload := base64.RawURLEncoding.EncodeToString([]byte(fmt.Sprintf("%s|%d|%d", username, tokenVersion, exp)))
 	http.SetCookie(w, &http.Cookie{
 		Name:     SessionCookie,
 		Value:    payload + "." + m.sign(payload),
@@ -72,31 +72,35 @@ func (m *Manager) ClearSession(w http.ResponseWriter) {
 	})
 }
 
-func (m *Manager) Authenticate(r *http.Request) (string, bool) {
+func (m *Manager) Authenticate(r *http.Request) (string, int, bool) {
 	c, err := r.Cookie(SessionCookie)
 	if err != nil {
-		return "", false
+		return "", 0, false
 	}
 	parts := strings.Split(c.Value, ".")
 	if len(parts) != 2 {
-		return "", false
+		return "", 0, false
 	}
 	if !equal(parts[1], m.sign(parts[0])) {
-		return "", false
+		return "", 0, false
 	}
 	raw, err := base64.RawURLEncoding.DecodeString(parts[0])
 	if err != nil {
-		return "", false
+		return "", 0, false
 	}
 	fields := strings.Split(string(raw), "|")
-	if len(fields) != 2 {
-		return "", false
+	if len(fields) != 3 {
+		return "", 0, false
 	}
-	exp, err := strconv.ParseInt(fields[1], 10, 64)
+	ver, err := strconv.Atoi(fields[1])
+	if err != nil || ver < 1 {
+		return "", 0, false
+	}
+	exp, err := strconv.ParseInt(fields[2], 10, 64)
 	if err != nil || exp < time.Now().Unix() || fields[0] == "" {
-		return "", false
+		return "", 0, false
 	}
-	return fields[0], true
+	return fields[0], ver, true
 }
 
 // Installation URLs are stateless HMAC tokens so iOS system downloader
@@ -148,6 +152,28 @@ func (m *Manager) VerifyCallback(exp int64, sig string) bool {
 		return false
 	}
 	return equal(sig, m.sign(fmt.Sprintf("udid-callback:%d", exp)))
+}
+
+func (m *Manager) UDIDShareURL(baseURL string, exp int64, action string) string {
+	sig := m.sign(fmt.Sprintf("udid-share:%d:%s", exp, action))
+	switch action {
+	case "profile":
+		return fmt.Sprintf("%s/u/%d/%s/profile.mobileconfig", baseURL, exp, sig)
+	case "remove":
+		return fmt.Sprintf("%s/u/%d/%s/remove.mobileconfig", baseURL, exp, sig)
+	default:
+		return fmt.Sprintf("%s/u/%d/%s", baseURL, exp, sig)
+	}
+}
+
+func (m *Manager) VerifyUDIDShare(exp int64, sig, action string) bool {
+	if exp < time.Now().Unix() {
+		return false
+	}
+	if action != "page" && action != "profile" && action != "remove" {
+		return false
+	}
+	return equal(sig, m.sign(fmt.Sprintf("udid-share:%d:%s", exp, action)))
 }
 
 func ItmsLink(manifestURL string) string {

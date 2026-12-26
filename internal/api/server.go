@@ -1,6 +1,7 @@
 package api
 
 import (
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"io/fs"
@@ -51,13 +52,19 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/auth/password", s.withRecover(s.requireAuth(s.handleChangePassword)))
 
 	mux.HandleFunc("GET /api/apps", s.withRecover(s.requireAuth(s.handleListApps)))
-	mux.HandleFunc("POST /api/apps", s.withRecover(s.requireAuth(s.handleUploadIPA)))
+	mux.HandleFunc("POST /api/apps", s.withRecover(s.requireAuthOrUploadToken(s.handleUploadIPA)))
 	mux.HandleFunc("GET /api/apps/{id}", s.withRecover(s.requireAuth(s.handleGetApp)))
 	mux.HandleFunc("DELETE /api/apps/{id}", s.withRecover(s.requireAuth(s.handleDeleteApp)))
+	mux.HandleFunc("POST /api/apps/{id}/prune", s.withRecover(s.requireAuth(s.handlePruneAppBuilds)))
 	mux.HandleFunc("GET /api/apps/{id}/builds", s.withRecover(s.requireAuth(s.handleListBuilds)))
 	mux.HandleFunc("GET /api/apps/{id}/install-token", s.withRecover(s.requireAuth(s.handleGetInstallToken)))
 	mux.HandleFunc("POST /api/apps/{id}/install-token/rotate", s.withRecover(s.requireAuth(s.handleRotateInstallToken)))
 	mux.HandleFunc("PATCH /api/apps/{id}/install-token", s.withRecover(s.requireAuth(s.handleSetInstallTokenEnabled)))
+
+	mux.HandleFunc("GET /api/settings", s.withRecover(s.requireAuth(s.handleGetSettings)))
+	mux.HandleFunc("PATCH /api/settings", s.withRecover(s.requireAuth(s.handleUpdateSettings)))
+	mux.HandleFunc("POST /api/settings/upload-token/rotate", s.withRecover(s.requireAuth(s.handleRotateUploadToken)))
+	mux.HandleFunc("DELETE /api/settings/upload-token", s.withRecover(s.requireAuth(s.handleDeleteUploadToken)))
 
 	mux.HandleFunc("GET /api/builds/{id}/install-link", s.withRecover(s.requireAuth(s.handleInstallLink)))
 	mux.HandleFunc("PATCH /api/builds/{id}", s.withRecover(s.requireAuth(s.handleUpdateBuild)))
@@ -68,9 +75,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PATCH /api/devices/{id}", s.withRecover(s.requireAuth(s.handleUpdateDevice)))
 	mux.HandleFunc("DELETE /api/devices/{id}", s.withRecover(s.requireAuth(s.handleDeleteDevice)))
 
+	mux.HandleFunc("GET /api/udid/share-link", s.withRecover(s.requireAuth(s.handleUDIDShareLink)))
 	mux.HandleFunc("GET /api/udid/profile.mobileconfig", s.withRecover(s.handleCollectProfile))
 	mux.HandleFunc("GET /api/udid/remove.mobileconfig", s.withRecover(s.handleRemoveProfile))
 	mux.HandleFunc("POST /api/udid/callback", s.withRecover(s.handleUDIDCallback))
+	mux.HandleFunc("GET /u/{exp}/{sig}", s.withRecover(s.handleUDIDSharePage))
+	mux.HandleFunc("GET /u/{exp}/{sig}/profile.mobileconfig", s.withRecover(s.handleSharedCollectProfile))
+	mux.HandleFunc("GET /u/{exp}/{sig}/remove.mobileconfig", s.withRecover(s.handleSharedRemoveProfile))
 
 	mux.HandleFunc("GET /api/check-update", s.withRecover(s.handleCheckUpdate))
 	mux.HandleFunc("GET /api/app-install", s.withRecover(s.handleAppInstall))
@@ -94,13 +105,50 @@ func (s *Server) withRecover(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+func (s *Server) authenticateSession(r *http.Request) (string, bool) {
+	username, ver, ok := s.auth.Authenticate(r)
+	if !ok {
+		return "", false
+	}
+	user, err := s.store.GetUserByUsername(username)
+	if err != nil || user.TokenVersion != ver {
+		return "", false
+	}
+	return username, true
+}
+
 func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if _, ok := s.auth.Authenticate(r); !ok {
+		if _, ok := s.authenticateSession(r); !ok {
 			writeError(w, http.StatusUnauthorized, "authentication required")
 			return
 		}
 		next(w, r)
+	}
+}
+
+func (s *Server) requireAuthOrUploadToken(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if _, ok := s.authenticateSession(r); ok {
+			next(w, r)
+			return
+		}
+		authz := strings.TrimSpace(r.Header.Get("Authorization"))
+		if len(authz) > 7 && strings.EqualFold(authz[:7], "Bearer ") {
+			token := strings.TrimSpace(authz[7:])
+			if token != "" {
+				if s.cfg.UploadToken != "" && subtle.ConstantTimeCompare([]byte(token), []byte(s.cfg.UploadToken)) == 1 {
+					next(w, r)
+					return
+				}
+				if dbToken, err := s.store.GetSetting("upload_token"); err == nil && dbToken != "" &&
+					subtle.ConstantTimeCompare([]byte(token), []byte(dbToken)) == 1 {
+					next(w, r)
+					return
+				}
+			}
+		}
+		writeError(w, http.StatusUnauthorized, "authentication required")
 	}
 }
 

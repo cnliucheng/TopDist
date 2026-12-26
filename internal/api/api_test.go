@@ -169,17 +169,25 @@ func TestEndToEnd(t *testing.T) {
 		t.Fatalf("ipa download mismatch: %d len=%d", rec.Code, rec.Body.Len())
 	}
 	pagePath := strings.TrimPrefix(link["page_url"], cfg.BaseURL)
-	if rec := do("GET", pagePath, nil, nil); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "安装到 iPhone") {
+	if rec := do("GET", pagePath, nil, nil); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "安装到 iPhone") || !strings.Contains(rec.Body.String(), "initial release") {
 		t.Fatalf("install page failed: %d", rec.Code)
 	}
 	if rec := do("GET", strings.Replace(ipaPath, "app.ipa", "evil.ipa", 1), nil, nil); rec.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 for tampered filename, got %d", rec.Code)
 	}
 
-	// Update check.
+	// Update check (version and same-version build number comparison).
 	rec = do("GET", "/api/check-update?bundle_id=com.example.topdist&version=1.0.0", nil, nil)
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"needs_update":true`) {
 		t.Fatalf("check-update failed: %d %s", rec.Code, rec.Body.String())
+	}
+	rec = do("GET", "/api/check-update?bundle_id=com.example.topdist&version=2.0.0&build=6", nil, nil)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"needs_update":true`) {
+		t.Fatalf("check-update by build number failed: %d %s", rec.Code, rec.Body.String())
+	}
+	rec = do("GET", "/api/check-update?bundle_id=com.example.topdist&version=2.0.0&build=7", nil, nil)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"needs_update":false`) {
+		t.Fatalf("check-update same version/build should not update: %d %s", rec.Code, rec.Body.String())
 	}
 
 	// UDID collect profile and callback.
@@ -274,4 +282,149 @@ func TestEndToEnd(t *testing.T) {
 	if rotated.InstallToken == "" || rotated.InstallToken == tokenResp.InstallToken {
 		t.Fatal("token was not rotated")
 	}
+
+	// GetApp detail and ListBuilds endpoints.
+	rec = do("GET", "/api/apps/1", nil, session)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"bundle_id":"com.example.topdist"`) {
+		t.Fatalf("get app detail failed: %d %s", rec.Code, rec.Body.String())
+	}
+	rec = do("GET", "/api/apps/1/builds", nil, session)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"bundle_id":"com.example.topdist"`) {
+		t.Fatalf("list builds failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Manual device creation with modern 8-16 UDID format.
+	modernUDID := "00008020-001C2D3E4F5A6B7C"
+	devBody, _ := json.Marshal(map[string]string{"udid": modernUDID, "name": "iPhone 16"})
+	rec = do("POST", "/api/devices", bytes.NewReader(devBody), session)
+	if rec.Code != http.StatusCreated || !strings.Contains(rec.Body.String(), modernUDID) {
+		t.Fatalf("create modern device failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Delete app removes DB row and IPA file on disk.
+	ipaDiskPath := filepath.Join(dir, "ipa", build.IPAFile)
+	if _, err := os.Stat(ipaDiskPath); err != nil {
+		t.Fatalf("expected ipa file on disk before delete: %v", err)
+	}
+	rec = do("DELETE", "/api/apps/1", nil, session)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("delete app failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if _, err := os.Stat(ipaDiskPath); !os.IsNotExist(err) {
+		t.Fatalf("expected ipa file removed after delete, err=%v", err)
+	}
+	if rec := do("GET", "/api/apps/1", nil, session); rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 after delete app, got %d", rec.Code)
+	}
+
+	// Login rate limiting respects X-Real-IP when coming from loopback proxy.
+	badCreds, _ := json.Marshal(map[string]string{"username": "admin", "password": "wrong"})
+	sendLoginFrom := func(realIP string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest("POST", "/api/login", bytes.NewReader(badCreds))
+		r.RemoteAddr = "127.0.0.1:54321"
+		r.Header.Set("X-Real-IP", realIP)
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		return w
+	}
+	for i := 0; i < 10; i++ {
+		if w := sendLoginFrom("203.0.113.10"); w.Code != http.StatusUnauthorized {
+			t.Fatalf("attempt %d expected 401, got %d", i+1, w.Code)
+		}
+	}
+	if w := sendLoginFrom("203.0.113.10"); w.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 for exhausted IP, got %d", w.Code)
+	}
+	if w := sendLoginFrom("203.0.113.20"); w.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for different X-Real-IP, got %d", w.Code)
+	}
+
+	// Shared temporary UDID collection link works without login.
+	rec = do("GET", "/api/udid/share-link", nil, session)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("share-link failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var shareResp map[string]string
+	_ = json.Unmarshal(rec.Body.Bytes(), &shareResp)
+	for _, k := range []string{"page_url", "profile_url", "remove_url"} {
+		p := strings.TrimPrefix(shareResp[k], cfg.BaseURL)
+		if r := do("GET", p, nil, nil); r.Code != http.StatusOK {
+			t.Fatalf("public share %s failed: %d %s", k, r.Code, r.Body.String())
+		}
+	}
+
+	// CI/CD Bearer upload token + auto retain prune + manual prune.
+	rec = do("POST", "/api/settings/upload-token/rotate", nil, session)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("rotate upload token failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var upTok struct {
+		UploadToken string `json:"upload_token"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &upTok)
+	if upTok.UploadToken == "" {
+		t.Fatal("empty upload token")
+	}
+	uploadWithToken := func(token, note string) *httptest.ResponseRecorder {
+		var f bytes.Buffer
+		w := multipart.NewWriter(&f)
+		p, _ := w.CreateFormFile("ipa", "ci.ipa")
+		_, _ = p.Write(ipaBytes)
+		_ = w.WriteField("changelog", note)
+		_ = w.Close()
+		r := httptest.NewRequest("POST", "/api/apps", &f)
+		r.Header.Set("Content-Type", w.FormDataContentType())
+		if token != "" {
+			r.Header.Set("Authorization", "Bearer "+token)
+		}
+		rw := httptest.NewRecorder()
+		handler.ServeHTTP(rw, r)
+		return rw
+	}
+	if r := uploadWithToken("bad-token", "nope"); r.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for bad upload token, got %d", r.Code)
+	}
+	rec = uploadWithToken(upTok.UploadToken, "ci build 1")
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("upload with bearer token failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var ciBuild1 store.Build
+	_ = json.Unmarshal(rec.Body.Bytes(), &ciBuild1)
+	if ciBuild1.Changelog != "ci build 1" {
+		t.Fatalf("expected changelog 'ci build 1', got %q", ciBuild1.Changelog)
+	}
+	_ = uploadWithToken(upTok.UploadToken, "ci build 2")
+	_ = uploadWithToken(upTok.UploadToken, "ci build 3")
+	rec = do("POST", "/api/apps/"+jsonNumber(ciBuild1.AppID)+"/prune", strings.NewReader(`{"keep":1}`), session)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"removed":2`) {
+		t.Fatalf("prune failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Changing password revokes the old session cookie.
+	oldSession := session
+	pwBody, _ := json.Marshal(map[string]string{"old_password": "secretpass", "new_password": "newsecretpass"})
+	rec = do("POST", "/api/auth/password", bytes.NewReader(pwBody), oldSession)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("change password failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var newSession *http.Cookie
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == auth.SessionCookie {
+			newSession = c
+		}
+	}
+	if newSession == nil {
+		t.Fatal("missing refreshed session cookie after password change")
+	}
+	if r := do("GET", "/api/me", nil, oldSession); r.Code != http.StatusUnauthorized {
+		t.Fatalf("expected old session revoked (401), got %d", r.Code)
+	}
+	if r := do("GET", "/api/me", nil, newSession); r.Code != http.StatusOK {
+		t.Fatalf("expected new session valid (200), got %d", r.Code)
+	}
+}
+
+func jsonNumber(id int64) string {
+	b, _ := json.Marshal(id)
+	return string(b)
 }

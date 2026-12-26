@@ -33,12 +33,16 @@ public struct TopDistUpdateStrings: Sendable {
     public let title: String
     public let laterButton: String
     public let updateButton: String
+    public let errorTitle: String
+    public let okButton: String
     public let message: @Sendable (String, String) -> String
 
     public init(
         title: String = "Update Available",
         laterButton: String = "Later",
         updateButton: String = "Update",
+        errorTitle: String = "Update Failed",
+        okButton: String = "OK",
         message: @escaping @Sendable (String, String) -> String = { version, notes in
             notes.isEmpty
                 ? "Version \(version) is available. Install it now?"
@@ -48,6 +52,8 @@ public struct TopDistUpdateStrings: Sendable {
         self.title = title
         self.laterButton = laterButton
         self.updateButton = updateButton
+        self.errorTitle = errorTitle
+        self.okButton = okButton
         self.message = message
     }
 }
@@ -106,23 +112,28 @@ public enum TopDistUpdate {
     @MainActor
     public static func checkAndPrompt(
         presentingFrom controller: UIViewController? = nil,
-        currentVersion: String? = nil
+        currentVersion: String? = nil,
+        currentBuildNumber: String? = nil,
+        onError: (@MainActor @Sendable (Error) -> Void)? = nil
     ) async throws {
         guard let config = configuration else { throw TopDistUpdateError.notConfigured }
         let version = currentVersion ?? Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+        let buildNumber = currentBuildNumber ?? Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
         let info = try await check(
             baseURL: config.baseURL,
             bundleID: config.bundleID,
-            currentVersion: version
+            currentVersion: version,
+            currentBuildNumber: buildNumber
         )
         guard info.needsUpdate else { return }
-        await present(info, from: controller, config: config)
+        await present(info, from: controller, config: config, onError: onError)
     }
 
     public static func check(
         baseURL: String,
         bundleID: String = Bundle.main.bundleIdentifier ?? "",
         currentVersion: String? = nil,
+        currentBuildNumber: String? = nil,
         session: URLSession = .shared
     ) async throws -> TopDistUpdateInfo {
         guard let base = validatedBaseURL(baseURL) else { throw TopDistUpdateError.invalidBaseURL }
@@ -132,6 +143,9 @@ public enum TopDistUpdate {
         var items = [URLQueryItem(name: "bundle_id", value: bundleID)]
         if let currentVersion {
             items.append(URLQueryItem(name: "version", value: currentVersion))
+        }
+        if let currentBuildNumber, !currentBuildNumber.isEmpty {
+            items.append(URLQueryItem(name: "build", value: currentBuildNumber))
         }
         components.queryItems = items
         guard let url = components.url else { throw TopDistUpdateError.invalidBaseURL }
@@ -181,7 +195,12 @@ public enum TopDistUpdate {
     }
 
     @MainActor
-    private static func present(_ info: TopDistUpdateInfo, from controller: UIViewController?, config: Configuration) async {
+    private static func present(
+        _ info: TopDistUpdateInfo,
+        from controller: UIViewController?,
+        config: Configuration,
+        onError: (@MainActor @Sendable (Error) -> Void)?
+    ) async {
         guard let presenter = topViewController(from: controller) else { return }
         let copy = strings
         let alert = UIAlertController(
@@ -192,11 +211,25 @@ public enum TopDistUpdate {
         alert.addAction(UIAlertAction(title: copy.laterButton, style: .cancel))
         alert.addAction(UIAlertAction(title: copy.updateButton, style: .default) { _ in
             Task { @MainActor in
-                try? await openInstall(
-                    baseURL: config.baseURL,
-                    bundleID: config.bundleID,
-                    installToken: config.installToken
-                )
+                do {
+                    try await openInstall(
+                        baseURL: config.baseURL,
+                        bundleID: config.bundleID,
+                        installToken: config.installToken
+                    )
+                } catch {
+                    if let onError {
+                        onError(error)
+                    } else if let errPresenter = topViewController(from: controller) {
+                        let errAlert = UIAlertController(
+                            title: copy.errorTitle,
+                            message: error.localizedDescription,
+                            preferredStyle: .alert
+                        )
+                        errAlert.addAction(UIAlertAction(title: copy.okButton, style: .default))
+                        errPresenter.present(errAlert, animated: true)
+                    }
+                }
             }
         })
         presenter.present(alert, animated: true)

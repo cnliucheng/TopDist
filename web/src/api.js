@@ -1,3 +1,9 @@
+let onUnauthorized = null
+
+export function setUnauthorizedHandler(fn) {
+  onUnauthorized = fn
+}
+
 async function request(path, options = {}) {
   const res = await fetch(path, {
     credentials: 'same-origin',
@@ -10,6 +16,9 @@ async function request(path, options = {}) {
     },
   })
   if (res.status === 401) {
+    if (onUnauthorized && path !== '/api/login' && path !== '/api/me') {
+      onUnauthorized()
+    }
     const err = new Error('登录状态已过期')
     err.status = 401
     throw err
@@ -48,6 +57,11 @@ export const api = {
       body: JSON.stringify({ enabled }),
     }),
   deleteApp: (appId) => request(`/api/apps/${appId}`, { method: 'DELETE' }),
+  pruneBuilds: (appId, keep) =>
+    request(`/api/apps/${appId}/prune`, {
+      method: 'POST',
+      body: JSON.stringify({ keep }),
+    }),
   deleteBuild: (buildId) => request(`/api/builds/${buildId}`, { method: 'DELETE' }),
   updateBuild: (buildId, changelog) =>
     request(`/api/builds/${buildId}`, {
@@ -55,7 +69,19 @@ export const api = {
       body: JSON.stringify({ changelog }),
     }),
 
+  settings: () => request('/api/settings'),
+  updateSettings: (payload) =>
+    request('/api/settings', {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  rotateUploadToken: () =>
+    request('/api/settings/upload-token/rotate', { method: 'POST' }),
+  deleteUploadToken: () =>
+    request('/api/settings/upload-token', { method: 'DELETE' }),
+
   devices: () => request('/api/devices'),
+  udidShareLink: () => request('/api/udid/share-link'),
   createDevice: (udid, name, note) =>
     request('/api/devices', {
       method: 'POST',
@@ -82,6 +108,9 @@ export const api = {
         }
       }
       xhr.onload = () => {
+        if (xhr.status === 401 && onUnauthorized) {
+          onUnauthorized()
+        }
         let data
         try {
           data = JSON.parse(xhr.responseText)

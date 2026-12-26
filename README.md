@@ -96,6 +96,8 @@ systemctl enable --now topdist
 | `TOPDIST_BASE_URL` | `http://localhost:8080` | 对外访问的完整根地址，部署时必须设为公网 HTTPS 域名 |
 | `TOPDIST_ADMIN_USER` | `admin` | 管理员用户名 |
 | `TOPDIST_ADMIN_PASS` | 随机生成 | 初始管理员密码；首次启动后可在界面修改 |
+| `TOPDIST_UPLOAD_TOKEN` | 空 | 可选，用于 CI/CD 通过 `Authorization: Bearer <token>` 调用 `POST /api/apps` 上传 IPA（也可在「设置」中生成） |
+| `TOPDIST_RETAIN_BUILDS` | `0` | 可选，每个应用自动保留最近 N 个构建，`0` 表示不限制（也可在「设置」中调整） |
 | `secret.key` | 自动生成 | 位于 `TOPDIST_DATA` 下，用于会话与安装链接签名，务必备份、勿泄露 |
 
 签名链接与会话有效期：安装链接 30 分钟（`InstallTTL = 1800`），登录会话 24 小时（`SessionTTL = 86400`）；当 `TOPDIST_BASE_URL` 以 `https://` 开头时自动启用 Secure Cookie。
@@ -137,24 +139,31 @@ Task { @MainActor in try? await TopDistUpdate.checkAndPrompt() }
 |---|---|---|
 | `POST` | `/api/login`、`/api/logout` | 登录 / 退出（含频率限制） |
 | `GET` | `/api/me`、`POST /api/auth/password` | 当前用户 / 修改密码 |
-| `GET/POST` | `/api/apps` | 应用列表 / 上传 IPA |
+| `GET/POST` | `/api/apps` | 应用列表 / 上传 IPA（`POST` 也支持 `Authorization: Bearer <upload_token>`） |
 | `GET/DELETE` | `/api/apps/{id}` | 应用详情 / 删除应用及其构建 |
-| `GET` | `/api/apps/{id}/builds` | 构建历史 |
+| `POST` | `/api/apps/{id}/prune` | 清理旧构建，仅保留最近 `keep` 个 |
+| `GET` | `/api/apps/{id}/builds` | 构建历史（含安装次数） |
 | `GET/POST/PATCH` | `/api/apps/{id}/install-token*` | 查看 / 轮换 / 启停安装令牌 |
+| `GET/PATCH` | `/api/settings` | 读取 / 更新构建留存策略 |
+| `POST/DELETE` | `/api/settings/upload-token*` | 生成/轮换/清除 CI/CD 上传令牌 |
 | `GET` | `/api/builds/{id}/install-link` | 签发安装链接与二维码落地页 |
 | `PATCH/DELETE` | `/api/builds/{id}` | 更新 changelog / 删除构建 |
 | `GET/POST` | `/api/devices` | UDID 列表 / 手动补录 |
 | `PATCH/DELETE` | `/api/devices/{id}` | 修改备注 / 删除设备 |
+| `GET` | `/api/udid/share-link` | 生成免登录临时 UDID 采集链接与二维码 |
+| `GET` | `/api/udid/profile.mobileconfig` | 下发 UDID 采集描述文件 |
+| `GET` | `/api/udid/remove.mobileconfig` | 下发清除采集配置 |
 
 公开接口：
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | `GET` | `/api/health` | 健康检查 |
-| `GET` | `/api/udid/profile.mobileconfig` | 下发 UDID 采集描述文件 |
-| `GET` | `/api/udid/remove.mobileconfig` | 下发清除采集配置 |
 | `POST` | `/api/udid/callback` | 接收设备 UDID 回调 |
-| `GET` | `/api/check-update?bundle_id=&version=` | 版本检测（不返回 IPA 直链） |
+| `GET` | `/u/{exp}/{sig}` | 临时签名 UDID 采集页（免登录） |
+| `GET` | `/u/{exp}/{sig}/profile.mobileconfig` | 临时签名 UDID 采集描述文件 |
+| `GET` | `/u/{exp}/{sig}/remove.mobileconfig` | 临时签名清除采集描述文件 |
+| `GET` | `/api/check-update?bundle_id=&version=&build=` | 版本检测（支持同版本比较 Build 号，不返回 IPA 直链） |
 | `GET` | `/api/app-install?bundle_id=&token=` | 凭安装令牌换取签名安装链接 |
 | `GET` | `/d/{buildID}/{exp}/{sig}/{name}` | 验签后提供 `manifest.plist` / `app.ipa` / `icon.png` |
 | `GET` | `/install/{buildID}/{exp}/{sig}` | 签名安装落地页 |
