@@ -1,0 +1,21 @@
+[Unit]
+Description=TopDist Private iOS App Distribution
+After=network.target
+
+[Service]
+Type=simple
+User=topdist
+Group=topdist
+WorkingDirectory=/opt/topdist
+Environment=TOPDIST_ADDR=127.0.0.1:8080
+Environment=TOPDIST_BASE_URL=https://dist.example.com
+Environment=TOPDIST_DATA=/opt/topdist/data
+Environment=TOPDIST_ADMIN_USER=admin
+# Set TOPDIST_ADMIN_PASS explicitly, or leave unset to generate one in the journal on first boot.
+ExecStart=/opt/topdist/bin/topdist
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target
