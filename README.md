@@ -67,7 +67,10 @@ make test
 
 ## 部署到 VPS
 
-1. 在 VPS 上编译（或本地交叉编译后上传）：
+1. 使用 GitHub Actions 自动构建或本地编译：
+   - **CI**：每次推送或 PR 到 `main` 会自动构建前端、运行测试，并在 Actions 中产出 `topdist-linux-amd64` / `topdist-linux-arm64` Artifacts。
+   - **Release**：在 GitHub 仓库 **Actions → Release → Run workflow** 手动输入版本号（如 `v0.1.0`），会自动交叉编译 `linux/amd64`、`linux/arm64`、`darwin/arm64` 并连同 `checksums.txt` 发布到 Releases。
+   - **本地编译**：
 
 ```bash
 make build
