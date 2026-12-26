@@ -187,4 +187,4 @@ Task { @MainActor in try? await TopDistUpdate.checkAndPrompt() }
 
 ## License
 
-沿用仓库原有的 GPL-3.0 许可，见 [LICENSE](LICENSE)。
+采用自定义的「署名与非商业授权」许可：允许免费使用、修改和分发（须保留 `Copyright (c) 2026 cnliucheng` 与许可文本，并注明修改），商业使用须事先取得作者书面授权。详见 [LICENSE](LICENSE)。
